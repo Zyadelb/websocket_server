@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<body>
+<h1>WebSocket Test</h1>
+<div id="log"></div>
+<script>
+const log = document.getElementById('log');
+const ws = new WebSocket('ws://localhost:8000');
+
+ws.onopen = () => {
+    log.innerHTML += '<p style="color:green">✓ Connected!</p>';
+    ws.send('Hello from browser!');
+};
+
+ws.onmessage = (e) => {
+    console.log('Echo:', e.data);  // Should see "Echo: Hello!"
+};
+
+ws.onerror = (e) => {
+    log.innerHTML += '<p style="color:red">✗ Error</p>';
+};
+
+ws.onclose = () => {
+    log.innerHTML += '<p>Disconnected</p>';
+};
+
+</script>
+</body>
+</html>
