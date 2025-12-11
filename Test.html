@@ -9,7 +9,14 @@ const ws = new WebSocket('ws://localhost:8000');
 
 ws.onopen = () => {
     log.innerHTML += '<p style="color:green">✓ Connected!</p>';
-    ws.send('Hello from browser!');
+    
+    // Send join message
+    const joinMsg = {
+        type: "Join",
+        room_id: "test-room",
+        user_id: "alice"
+    };
+    ws.send(JSON.stringify(joinMsg));
 };
 
 ws.onmessage = (e) => {
