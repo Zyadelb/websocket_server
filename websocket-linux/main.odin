@@ -60,18 +60,27 @@ main :: proc() {
         fmt.eprintln("Failed to listen to UDP:", err_UDP)
         os.exit(2)
     }
+
+    fmt.printfln("UDP server listening on address %v", UDP_endpoint)
+    
     // TODO: Create epoll instance
     epoll_fd, _ := linux.epoll_create1({linux.EPoll_Flags_Bits.FDCLOEXEC})
 
-    event : linux.EPoll_Event = {
+    tcp_event : linux.EPoll_Event = {
         events = {linux.EPoll_Event_Kind.IN},
         data = linux.EPoll_Data{fd = cast(linux.Fd)listener}
     }
+
+    udp_event : linux.EPoll_Event = {
+        events = {linux.EPoll_Event_Kind.IN},
+        data = linux.EPoll_Data{fd = cast(linux.Fd)UDP_socket}
+    }
+
     
     // TODO: Add listener socket to epoll
     // (We want to know when new clients connect)
-    error_TCP := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)listener, &event)
-    error_UDP := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)UDP_socket, &event)
+    error_TCP := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)listener, &tcp_event)
+    error_UDP := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)UDP_socket, &udp_event)    
     
     fmt.printfln("WebSocket server listening on port %d", TCP_endpoint.port)
 
@@ -285,6 +294,8 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
 
     n, UDP_endpoint, error := net.recv_udp(UDP_socket, string_buffer)
 
+    fmt.printfln("Received UDP packet: %d bytes from %v", n, UDP_endpoint)
+
     if error == net.UDP_Recv_Error.None {
         if buffer[0] == 0 {
             UDP_info := UDP_endpoints[UDP_endpoint]
@@ -302,8 +313,11 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 user_id = user_id,
                 room_id = room_id,
             }
-            user_info := &rooms[room_id][user_id]
-            user_info^.UDP_addr = UDP_endpoint
+            room := rooms[room_id]
+            user := room[user_id]
+            user.UDP_addr = UDP_endpoint
+            room[user_id] = user
+
             builder := strings.builder_from_slice(string_buffer)
             reply : struct {type : string, UDP_endpoint : net.Endpoint} = {"udp_connected", UDP_endpoint}
             json.marshal_to_builder(
@@ -316,9 +330,11 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                     use_enum_names = true,
                 }
             )
+            fmt.println(reply)
             frame := websocket.encode_frame(builder.buf[:], .Text)
             defer delete(frame)
-            net.send_tcp(user_info^.TCP_socket, frame)
+            net.send_tcp(user.TCP_socket, frame)
+            fmt.println(frame)
         }
     }
 }

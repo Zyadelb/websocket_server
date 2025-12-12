@@ -16,7 +16,14 @@ Message :: struct {
 
 UDP_endpoint : net.Endpoint
 
+server_UDP_endpoint := net.Endpoint{
+        address = net.IP4_Loopback,
+        port = 9000,
+}
+
 main :: proc() {
+    fmt.printfln("UDP server is on address %v", server_UDP_endpoint)
+
     if len(os.args) < 2 {
         fmt.println("Usage: client <user_id>")
         os.exit(1)
@@ -24,12 +31,12 @@ main :: proc() {
     user_id := os.args[1]
     room_id := "test-room-guid-12345678901234567890"  // Same for both
 
-    endpoint := net.Endpoint{
+    server_TCP_endpoint := net.Endpoint{
     address = net.IP4_Loopback,
     port = 8000,
     }
 
-    socket, err := net.dial_tcp(endpoint)
+    socket, err := net.dial_tcp(server_TCP_endpoint)
     if err != nil {
         fmt.eprintln("Failed to connect:", err)
         os.exit(1)
@@ -62,6 +69,8 @@ main :: proc() {
         fmt.println("Sent Join message")
 	}
 
+
+    UDP_socket, error_UDP := net.make_unbound_udp_socket(.IP4)
     epoll_fd, _ := linux.epoll_create1({linux.EPoll_Flags_Bits.FDCLOEXEC})
 
     event : linux.EPoll_Event = {
@@ -72,32 +81,46 @@ main :: proc() {
     // TODO: Add listener socket to epoll
     // (We want to know when new clients connect)
     error_TCP := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)socket, &event)
-    if error_TCP == linux.Errno.NONE {
+    if error_TCP == linux.Errno.NONE && error_UDP == net.Create_Socket_Error.None {
+        i := 0
         for {
+            buffer: [4096]byte
+            buffer[0] = 1  // connection flag
+            copy(buffer[1:37], user_id)
+            copy(buffer[37:73], room_id)
+
+            // Send it a few times (UDP is unreliable, remember?)
+            i += 1
+            net.send_udp(UDP_socket, buffer[:73], server_UDP_endpoint)
+            //fmt.println("Sent UDP connection packet", i)
+
             // TODO: Wait for events
             event : linux.EPoll_Event
-            num_events, _ := linux.epoll_wait(epoll_fd, &event, 1, -1)
+            num_events, err_3 := linux.epoll_wait(epoll_fd, &event, 1, 100)
+
+            fmt.printfln("epoll returned: num_events=%d, errno=%v", num_events, err_3)
             
-            buffer: [4096]byte
-            n, err := net.recv_tcp(socket, buffer[:])
-            if err != nil || n == 0 {
-                fmt.println("Errored frame")
-            } else {
-                frame, consumed, ok := websocket.parse_frame(buffer[:n])
-                if !ok {
-                    fmt.println("Failed to parse frame")
+            if num_events > 0 && err_3 == linux.Errno.NONE {
+                n, err := net.recv_tcp(socket, buffer[:])
+
+                if err != nil || n == 0 {
+                    fmt.println("Errored frame")
                 } else {
-                    accept_message : struct {type : string, UDP_endpoint : net.Endpoint}
-                    err_3 := json.unmarshal(frame.payload, &accept_message, allocator = context.temp_allocator)
-                    if err_3 == nil && accept_message.type == "udp_connected" && accept_message.UDP_endpoint != {} {
-                        UDP_endpoint = accept_message.UDP_endpoint
-                        free_all(context.temp_allocator)
-                        break
+                    frame, consumed, ok := websocket.parse_frame(buffer[:n])
+                    if !ok {
+                        fmt.println("Failed to parse frame")
+                    } else {
+                        accept_message : struct {type : string, UDP_endpoint : net.Endpoint}
+                        err_4 := json.unmarshal(frame.payload, &accept_message, allocator = context.temp_allocator)
+                        if err_4 == nil && accept_message.type == "udp_connected" && accept_message.UDP_endpoint != {} {
+                            UDP_endpoint = accept_message.UDP_endpoint
+                            free_all(context.temp_allocator)
+                            fmt.println("Horaay!")
+                            break
+                        }
                     }
                 }
             }
-            
-            
         }
     } else {
         fmt.println("Failed to listen to TCP socket")
