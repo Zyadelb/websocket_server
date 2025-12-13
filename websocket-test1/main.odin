@@ -95,8 +95,8 @@ main :: proc() {
             //fmt.println("Sent UDP connection packet", i)
 
             // TODO: Wait for events
-            event : linux.EPoll_Event
-            num_events, err_3 := linux.epoll_wait(epoll_fd, &event, 1, 100)
+            connection_event : linux.EPoll_Event
+            num_events, err_3 := linux.epoll_wait(epoll_fd, &connection_event, 1, 100)
 
             fmt.printfln("epoll returned: num_events=%d, errno=%v", num_events, err_3)
             
