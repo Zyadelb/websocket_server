@@ -29,7 +29,7 @@ main :: proc() {
         os.exit(1)
     }
     user_id := os.args[1]
-    room_id := "test-room-guid-12345678901234567890"  // Same for both
+    room_id := "test-room-guid-123456789012345678901"  // Same for both
 
     server_TCP_endpoint := net.Endpoint{
     address = net.IP4_Loopback,
@@ -121,6 +121,20 @@ main :: proc() {
                     }
                 }
             }
+        }
+        buffer : [2048]byte
+        for {
+                buffer[0] = 0
+                message := fmt.bprint(buffer[1:], "Hello all other clients!")
+                _, err_5 := net.send_udp(UDP_socket, buffer[:len(message)+1], server_UDP_endpoint)
+                n, other_client, err_6 := net.recv_udp(UDP_socket, buffer[:])
+                if err_6 == net.UDP_Recv_Error.None && n > 0 {
+                    fmt.printfln("%v sent %v", other_client, string(buffer[:n]))
+                    buffer[0] = 0
+                    message = fmt.bprint(buffer[1:], "I have received your hello!")
+                    _, err_6 := net.send_udp(UDP_socket, buffer[:len(message)+1], server_UDP_endpoint)
+                    break
+                }
         }
     } else {
         fmt.println("Failed to listen to TCP socket")

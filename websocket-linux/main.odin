@@ -1,5 +1,6 @@
 package main
 
+import "core:time"
 import "core:strings"
 import "core:encoding/json"
 import "core:fmt"
@@ -14,24 +15,31 @@ Message :: struct {
     user_id: string,
 }
 
-users :: map[string] struct {
+user_info :: struct {
     TCP_socket: net.TCP_Socket,
-    TCP_addr : net.Endpoint,
     UDP_addr : net.Endpoint
 }
 
-rooms: map[string] users
+room_users :: map[string] ^user_info
 
-TCP_sockets : map[net.TCP_Socket] struct {
-    user_id: string,
+rooms: map[string] room_users
+
+TCP_socket_info :: struct {
     TCP_addr: net.Endpoint,
-    room_id: string
-}
-
-UDP_endpoints : map[net.Endpoint] struct {
     user_id: string,
     room_id: string
 }
+
+TCP_sockets : map[net.TCP_Socket] ^TCP_socket_info
+
+UDP_endpoint_info :: struct {
+    user_id: string,
+    room_id: string
+}
+
+UDP_endpoints : map[net.Endpoint] ^UDP_endpoint_info
+
+UDP_rate_limits : map[net.Endpoint] int
 
 main :: proc() {
     TCP_endpoint := net.Endpoint{
@@ -46,9 +54,11 @@ main :: proc() {
     }
     defer net.close(listener)
 
-    TCP_sockets[listener] = {
-        user_id = "listener"
-    }
+    listener_pointer := new(TCP_socket_info)
+    listener_pointer^.TCP_addr = TCP_endpoint
+    listener_pointer^.user_id = fmt.aprint("listener")
+
+    TCP_sockets[listener] = listener_pointer
     
     UDP_endpoint := net.Endpoint{
         address = net.IP4_Loopback,
@@ -84,6 +94,8 @@ main :: proc() {
     
     fmt.printfln("WebSocket server listening on port %d", TCP_endpoint.port)
 
+    time_tracker := time.now()
+
     if error_TCP == linux.Errno.NONE && error_UDP == linux.Errno.NONE {
         for {
             // TODO: Wait for events
@@ -104,7 +116,11 @@ main :: proc() {
                     handle_client(epoll_fd, cast(net.TCP_Socket)events[i].data.fd)
                 }
             }
-            free_all(context.temp_allocator)
+            if time.diff(time_tracker, time.now()) > time.Second {
+                free_all(context.temp_allocator)
+                clear(&UDP_rate_limits)
+                time_tracker = time.now()
+            }
         }
     }
 }
@@ -158,9 +174,9 @@ accept_client :: proc(epoll_fd: linux.Fd, listener: net.TCP_Socket) {
         return
     }
 
-    TCP_sockets[client_socket] = {
-        TCP_addr = client_addr
-    }
+    client_pointer := new(TCP_socket_info)
+    client_pointer^.TCP_addr = client_addr
+    TCP_sockets[client_socket] = client_pointer
 
     fmt.println("✓ WebSocket connected!")
 }
@@ -189,25 +205,34 @@ handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
         message : Message
         is_valid := parse_JSON(frame.payload, &message)
         if is_valid && message.type == "Join" {
-            current_ref := &TCP_sockets[socket]
-            current_ref^.room_id = message.room_id
-            current_ref^.user_id = message.user_id
-            room := rooms[message.room_id]
-            if room == nil {
-                rooms[message.room_id] = make(users)
-                room = rooms[message.room_id]
+
+            current_socket := TCP_sockets[socket]
+            
+            if current_socket != nil {
+                if current_socket^.room_id != "" || current_socket^.user_id != "" {
+                    connection_cleanup(epoll_fd, socket)
+                }
+
+                current_socket^.room_id = message.room_id
+                current_socket^.user_id = message.user_id
+
+                user_pointer := new(user_info)
+                user_pointer^.TCP_socket = socket
+
+                room := rooms[message.room_id]
+                room[message.user_id] = user_pointer
+                rooms[message.room_id] = room
+
+                fmt.println("Message:", message)
+                fmt.println("Rooms:", rooms)
+                fmt.println("Room:", room)
+                fmt.println("Room:", rooms[message.room_id])
+                fmt.println("User:", room[message.user_id]^)
+                fmt.println("Sockets:", TCP_sockets)
             }
-            room[message.user_id] = {
-                TCP_socket = socket,
-                TCP_addr = TCP_sockets[socket].TCP_addr
-            }
-            fmt.println("Message:", message)
-            fmt.println("Rooms:", rooms)
-            fmt.println("Room:", room)
-            fmt.println("User:", room[message.user_id])
-            fmt.println("Sockets:", TCP_sockets)
         } else {
             connection_cleanup(epoll_fd, socket)
+            fmt.println("Bad TCP Message")
         }
         delete(message.type)
 
@@ -235,23 +260,38 @@ handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
 
 connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
     net.close(socket)
-    TCP_info := TCP_sockets[socket]
-    room := rooms[TCP_info.room_id]
-    user_info := room[TCP_info.user_id]
-    UDP_info := UDP_endpoints[user_info.UDP_addr]
-    delete_key(&UDP_endpoints, user_info.UDP_addr)
+    TCP_pointer := TCP_sockets[socket]
+    room_id := TCP_pointer^.room_id
+    user_id := TCP_pointer^.user_id
+
+    free(TCP_pointer)
     delete_key(&TCP_sockets, socket)
-    delete_key(&room, TCP_info.user_id)
-    if TCP_info.room_id != "" && len(room) == 0 {
-        delete(room)
-        delete_key(&rooms, TCP_info.room_id)
+
+    if room_id != "" {
+        room_users_map := rooms[room_id]
+        user_pointer := room_users_map[user_id]
+
+        UDP_addr := user_pointer^.UDP_addr
+
+        free(user_pointer)
+        delete_key(&room_users_map, user_id)
+
+        if len(room_users_map) == 0 {
+            delete(room_users_map)
+            delete_key(&rooms, room_id)
+        }
+        
+
+        UDP_info := UDP_endpoints[UDP_addr]
+
+        if UDP_info != nil {
+            delete_key(&UDP_endpoints, UDP_addr)
+            delete(UDP_info.room_id)
+            delete(UDP_info.user_id)
+            free(UDP_info)
+        }
     }
-    delete(TCP_info.room_id)
-    delete(TCP_info.user_id)
-    if UDP_info != {} {
-        delete_string(UDP_info.room_id)
-        delete_string(UDP_info.user_id)
-    }
+
     linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.DEL, cast(linux.Fd)(socket), nil)
     fmt.println("All cleaned up!")
 }
@@ -293,48 +333,86 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
     string_buffer := buffer[:]
 
     n, UDP_endpoint, error := net.recv_udp(UDP_socket, string_buffer)
+    UDP_endpoint_pointer := UDP_endpoints[UDP_endpoint]
+
+    UDP_rate_limit := UDP_rate_limits[UDP_endpoint]
+    UDP_rate_limit += 1
+    UDP_rate_limits[UDP_endpoint] = UDP_rate_limit
+
+    // Max 60 packets per second
+    if UDP_rate_limit > 60 {
+        fmt.printfln("Rate limit exceeded for %v", UDP_endpoint)
+        return
+    }
 
     fmt.printfln("Received UDP packet: %d bytes from %v", n, UDP_endpoint)
 
-    if error == net.UDP_Recv_Error.None {
+    if error == net.UDP_Recv_Error.None && n > 0 {
         if buffer[0] == 0 {
-            UDP_info := UDP_endpoints[UDP_endpoint]
-            room := rooms[UDP_info.room_id]
+            if UDP_endpoint_pointer != nil {
+                room := rooms[UDP_endpoint_pointer^.room_id]
 
-            for user, user_info in room {
-                if user != UDP_info.user_id {
-                    net.send_udp(UDP_socket, buffer[1:n], user_info.UDP_addr)
+                for user, user_info in room {
+                    if user != UDP_endpoint_pointer^.user_id {
+                        net.send_udp(UDP_socket, buffer[1:n], user_info.UDP_addr)
+                    }
                 }
             }
-        } else {
+        } else if n == 73 {
+            if UDP_endpoint_pointer == nil {
+                UDP_endpoint_pointer = new(UDP_endpoint_info)
+                UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
+            } else {
+                delete(UDP_endpoint_pointer^.room_id)
+                delete(UDP_endpoint_pointer^.user_id)
+            }
+            
             user_id := strings.clone(string(buffer[1:37]))
             room_id := strings.clone(string(buffer[37:73]))
-            UDP_endpoints[UDP_endpoint] = {
-                user_id = user_id,
-                room_id = room_id,
-            }
-            room := rooms[room_id]
-            user := room[user_id]
-            user.UDP_addr = UDP_endpoint
-            room[user_id] = user
 
-            builder := strings.builder_from_slice(string_buffer)
-            reply : struct {type : string, UDP_endpoint : net.Endpoint} = {"udp_connected", UDP_endpoint}
-            json.marshal_to_builder(
-                &builder,
-                reply,
-                &{
-                    // Adds indentation etc
-                    pretty = true,
-                    // Output enum member names instead of numeric value.
-                    use_enum_names = true,
+            user_pointer := rooms[room_id][user_id]
+            if user_pointer != nil {
+                UDP_endpoint_pointer^ = {
+                    user_id = user_id,
+                    room_id = room_id,
                 }
-            )
-            fmt.println(reply)
-            frame := websocket.encode_frame(builder.buf[:], .Text)
-            defer delete(frame)
-            net.send_tcp(user.TCP_socket, frame)
-            fmt.println(frame)
+
+                // Add these debug prints:
+                fmt.println("Rooms:", rooms)
+                fmt.printfln("UDP user_id: '%s' (len=%d)", UDP_endpoint_pointer^.user_id, len(UDP_endpoint_pointer^.user_id))
+                fmt.printfln("UDP room_id: '%s' (len=%d)", UDP_endpoint_pointer^.room_id, len(UDP_endpoint_pointer^.room_id))
+                fmt.printfln("Looking in room: %v", rooms[UDP_endpoint_pointer^.room_id])
+                fmt.printfln("Looking for user: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id])
+                fmt.printfln("User info: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id]^)
+                                
+                user_pointer^.UDP_addr = UDP_endpoint
+
+                builder := strings.builder_from_slice(string_buffer)
+                reply : struct {type : string, UDP_endpoint : net.Endpoint} = {"udp_connected", UDP_endpoint}
+                json.marshal_to_builder(
+                    &builder,
+                    reply,
+                    &{
+                        // Adds indentation etc
+                        pretty = true,
+                        // Output enum member names instead of numeric value.
+                        use_enum_names = true,
+                    }
+                )
+                fmt.println(reply)
+                frame := websocket.encode_frame(builder.buf[:], .Text)
+                defer delete(frame)
+                fmt.println(user_pointer^.TCP_socket)
+                net.send_tcp(user_pointer^.TCP_socket, frame)
+                fmt.println(frame)
+                return
+            } else {
+                delete(user_id)
+                delete(room_id)
+                fmt.println("Bad UDP connection request")
+            }
+        } else {
+            fmt.println("Bad UDP connection request")
         }
     }
 }
