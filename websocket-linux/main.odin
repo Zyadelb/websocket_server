@@ -8,21 +8,20 @@ import "core:net"
 import "core:os"
 import "core:sys/linux"
 import "websocket"
-
-Message :: struct {
-    type: string,
-    room_id: string,
-    user_id: string,
-}
+import "signaling"
 
 user_info :: struct {
     TCP_socket: net.TCP_Socket,
-    UDP_addr : net.Endpoint
+    UDP_addr : net.Endpoint,
+    sdps : [dynamic]string,
+    ICE_candidates : [dynamic]string,
 }
 
 room_users :: map[string] ^user_info
 
 rooms: map[string] room_users
+
+online_users: map[string]net.TCP_Socket
 
 TCP_socket_info :: struct {
     TCP_addr: net.Endpoint,
@@ -40,6 +39,8 @@ UDP_endpoint_info :: struct {
 UDP_endpoints : map[net.Endpoint] ^UDP_endpoint_info
 
 UDP_rate_limits : map[net.Endpoint] int
+
+MAX_TCP_PAYLOAD_SIZE :: 2048
 
 main :: proc() {
     TCP_endpoint := net.Endpoint{
@@ -116,7 +117,7 @@ main :: proc() {
                     handle_client(epoll_fd, cast(net.TCP_Socket)events[i].data.fd)
                 }
             }
-            if time.diff(time_tracker, time.now()) > time.Second {
+            if time.diff(time_tracker, time.now()) >  time.Second {
                 free_all(context.temp_allocator)
                 clear(&UDP_rate_limits)
                 time_tracker = time.now()
@@ -184,57 +185,229 @@ accept_client :: proc(epoll_fd: linux.Fd, listener: net.TCP_Socket) {
 handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
     
     // Read handshake
-    buffer: [4096]byte
+    buffer: [MAX_TCP_PAYLOAD_SIZE]byte
+    slice := buffer[:]
+
     n, err := net.recv_tcp(socket, buffer[:])
     if err != nil || n == 0 {
         fmt.println("Client disconnected")
         connection_cleanup(epoll_fd, socket)
         return
-    }
-    
-    frame, consumed, ok := websocket.parse_frame(buffer[:n])
-    if !ok {
-        fmt.println("Failed to parse frame")
+    } else if err == net.TCP_Recv_Error.Insufficient_Resources {
+        fmt.println("Bad request")
+        connection_cleanup(epoll_fd, socket)
         return
     }
+
+    tracker : int
+
+    for tracker < n {
+        frame, consumed, ok := websocket.parse_frame(buffer[tracker:n])
+        if !ok {
+            fmt.println("Failed to parse frame")
+            return
+        }
+        tracker += consumed
+
+        handle_message(epoll_fd, socket, frame)
+    }
+}
     
+
+handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websocket.Frame) {
+
     // No delete needed! payload points into buffer
     
     #partial switch frame.opcode {
     case .Text:
-        message : Message
-        is_valid := parse_JSON(frame.payload, &message)
-        if is_valid && message.type == "Join" {
+        current_socket := TCP_sockets[socket]
 
-            current_socket := TCP_sockets[socket]
-            
-            if current_socket != nil {
-                if current_socket^.room_id != "" || current_socket^.user_id != "" {
-                    connection_cleanup(epoll_fd, socket)
-                }
+        if current_socket == nil {
+            return
+        }
 
-                current_socket^.room_id = message.room_id
-                current_socket^.user_id = message.user_id
+        message_union : signaling.Message_Union
 
-                user_pointer := new(user_info)
-                user_pointer^.TCP_socket = socket
+        is_valid := signaling.parse_message(frame.payload, &message_union)
+        if is_valid {
+            switch message in message_union {
+                case signaling.Join_Message:            
+                    if current_socket^.room_id != "" || current_socket^.user_id != "" {
+                        connection_cleanup(epoll_fd, socket)
+                        return
+                    }
 
-                room := rooms[message.room_id]
-                room[message.user_id] = user_pointer
-                rooms[message.room_id] = room
+                    current_socket^.room_id = message.room_id
+                    current_socket^.user_id = message.user_id
 
-                fmt.println("Message:", message)
-                fmt.println("Rooms:", rooms)
-                fmt.println("Room:", room)
-                fmt.println("Room:", rooms[message.room_id])
-                fmt.println("User:", room[message.user_id]^)
-                fmt.println("Sockets:", TCP_sockets)
+                    user_pointer := new(user_info)
+                    user_pointer^.TCP_socket = socket
+                    user_pointer^.sdps = make([dynamic]string)
+                    user_pointer^.ICE_candidates = make([dynamic]string)
+
+                    room := rooms[message.room_id]
+                    previous_session := room[message.user_id]
+
+                    if previous_session != nil {
+                        connection_cleanup(epoll_fd, previous_session^.TCP_socket)
+                        fmt.println("Old session cleaned up.")
+                    }
+
+
+                    for user, user_info in room {
+                        // fmt.println("\n\nCached data of:", user, "\nsdp:", user_info.sdps[:], "\nICE:", user_info.ICE_candidates[:], "\n\n")
+
+                        for sdp in user_info.sdps {
+                            answer : signaling.Answer_Message = {
+                                type = "Answer",
+                                from = user,
+                                sdp = sdp,
+                            }
+
+                            // fmt.println ("\n\nPrepared cache:\n", answer, "\n\n")
+
+                            json_payload, error := json.marshal(
+                                answer,
+                                {
+                                    // Adds indentation etc
+                                    pretty = true,
+                                    // Output enum member names instead of numeric value.
+                                    use_enum_names = true,
+                                },
+                                context.temp_allocator
+                            )
+                            if error != nil {
+                                fmt.println("Cached sdp", error)
+                            }
+                            encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                            net.send_tcp(socket, encoded_frame)
+                            fmt.printfln("Sent cached %v to %v", answer, message.user_id)
+                            // time.sleep(10 * time.Second)
+                        }
+
+                        for ICE_candidate in user_info.ICE_candidates {
+                            answer : signaling.Forwarded_ICE_Candidate = {
+                                type = "ICE_Candidate",
+                                from = user,
+                                candidate = ICE_candidate,
+                            }
+
+                            // fmt.println ("\n\nPrepared cache:\n", answer, "\n\n")
+
+                            json_payload, error := json.marshal(
+                                answer,
+                                {
+                                    // Adds indentation etc
+                                    pretty = true,
+                                    // Output enum member names instead of numeric value.
+                                    use_enum_names = true,
+                                },
+                                context.temp_allocator
+                            )
+
+                            if error != nil {
+                                fmt.println("Cached ICE_Candidate", error)
+                            }
+                            encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                            net.send_tcp(socket, encoded_frame)
+                            fmt.printfln("Sent cached %v to %v", answer, message.user_id)
+                            // time.sleep(10 * time.Second)
+                        }
+
+                    }
+
+                    room[message.user_id] = user_pointer
+                    rooms[message.room_id] = room
+                    
+                    // fmt.println("Message:", message)
+                    // fmt.println("Rooms:", rooms)
+                    // fmt.println("Room:", room)
+                    // fmt.println("Room:", rooms[message.room_id])
+                    // fmt.println("User:", room[message.user_id]^)
+                    // fmt.println("Sockets:", TCP_sockets)
+
+                case signaling.Offer_Message:
+                    if message.is_room {
+                        room := rooms[message.to]
+                        current_user := current_socket^.user_id
+                        current_user_info := room[current_user]
+
+                        answer : signaling.Answer_Message = {
+                            type = "Answer",
+                            from = current_user,
+                            sdp = message.sdp,
+                        }
+
+                        // fmt.println ("\n\nPrepared:\n", answer, "\n\n")
+
+                        for user, user_info in room {
+                            if user != current_user {
+                                json_payload, error := json.marshal(
+                                    answer,
+                                    {
+                                        // Adds indentation etc
+                                        pretty = true,
+                                        // Output enum member names instead of numeric value.
+                                        use_enum_names = true,
+                                    },
+                                    context.temp_allocator,
+                                )
+                                if error != nil {
+                                    fmt.println("Answer:", error)
+                                }
+                                encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                                net.send_tcp(user_info^.TCP_socket, encoded_frame)
+                                fmt.printfln("Forwarded %v to %v", answer, user)
+                                // time.sleep(10 * time.Second)
+                            }
+                        }
+
+                        append(&current_user_info^.sdps, message.sdp)
+                    }
+
+                case signaling.ICE_Candidate_Message:
+                    if message.is_room {
+                        room := rooms[message.to]
+                        current_user := current_socket^.user_id
+                        current_user_info := room[current_user]
+
+                        answer : signaling.Forwarded_ICE_Candidate = {
+                            type = "ICE_Candidate",
+                            from = current_user,
+                            candidate = message.candidate,
+                        }
+
+                        // fmt.println ("\n\nPrepared:\n", answer, "\n\n")
+
+                        for user, user_info in room {
+                            if user != current_user {
+                                json_payload, error := json.marshal(
+                                    answer,
+                                    {
+                                        // Adds indentation etc
+                                        pretty = true,
+                                        // Output enum member names instead of numeric value.
+                                        use_enum_names = true,
+                                    },
+                                    context.temp_allocator
+                                )
+                                if error != nil {
+                                    fmt.println("ICE_Candidate:", error)
+                                }
+                                encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                                net.send_tcp(user_info^.TCP_socket, encoded_frame)
+                                fmt.printfln("Forwarded %v to %v", answer, user)
+                                // time.sleep(10 * time.Second)
+                            }
+                        }
+                        append(&current_user_info^.ICE_candidates, message.candidate)
+                    }
             }
+            
         } else {
             connection_cleanup(epoll_fd, socket)
             fmt.println("Bad TCP Message")
         }
-        delete(message.type)
 
     case .Ping:
         fmt.println("Ping received, sending pong")
@@ -271,61 +444,43 @@ connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
         room_users_map := rooms[room_id]
         user_pointer := room_users_map[user_id]
 
-        UDP_addr := user_pointer^.UDP_addr
+        if user_pointer != nil {
+            UDP_addr := user_pointer^.UDP_addr
 
-        free(user_pointer)
-        delete_key(&room_users_map, user_id)
+            for sdp in user_pointer^.sdps{
+                delete(sdp)
+            }
 
-        if len(room_users_map) == 0 {
-            delete(room_users_map)
-            delete_key(&rooms, room_id)
-        }
-        
+            delete(user_pointer^.sdps)
 
-        UDP_info := UDP_endpoints[UDP_addr]
+            for ICE_candidate in user_pointer^.ICE_candidates{
+                delete(ICE_candidate)
+            }
 
-        if UDP_info != nil {
-            delete_key(&UDP_endpoints, UDP_addr)
-            delete(UDP_info.room_id)
-            delete(UDP_info.user_id)
-            free(UDP_info)
+            delete(user_pointer^.ICE_candidates)
+
+            free(user_pointer)
+            delete_key(&room_users_map, user_id)
+
+            if len(room_users_map) == 0 {
+                delete(room_users_map)
+                delete_key(&rooms, room_id)
+            }
+            
+
+            UDP_info := UDP_endpoints[UDP_addr]
+
+            if UDP_info != nil {
+                delete_key(&UDP_endpoints, UDP_addr)
+                delete(UDP_info.room_id)
+                delete(UDP_info.user_id)
+                free(UDP_info)
+            }
         }
     }
 
     linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.DEL, cast(linux.Fd)(socket), nil)
     fmt.println("All cleaned up!")
-}
-
-parse_JSON :: proc(payload: []byte, message: ^Message) -> (is_valid: bool) {    
-    value, error := json.parse(payload, allocator = context.temp_allocator)
-    
-    if error == json.Error.None {
-        object, is_object := value.(json.Object)
-
-        if is_object && len(object) == 3 { 
-            type, is_type := object["type"].(json.String)
-            room_id, is_room_id := object["room_id"].(json.String)
-            user_id, is_user_id := object["user_id"].(json.String)
-            is_not_empty := type != "" && room_id != "" && user_id != ""
-
-            if is_type && is_room_id && is_user_id && is_not_empty {
-                message^ = {
-                    type = strings.clone(type),
-                    room_id = strings.clone(room_id),
-                    user_id = strings.clone(user_id),
-                }
-                return true
-            } else {
-                fmt.println("Is invalid.")
-            }
-        } else {
-            fmt.println("Is incomplete.")
-        }
-    } else {
-        fmt.println(error)
-    }
-
-    return false
 }
 
 handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
@@ -349,8 +504,14 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
 
     if error == net.UDP_Recv_Error.None && n > 0 {
         if buffer[0] == 0 {
+            fmt.println("Entered the zero path.")
             if UDP_endpoint_pointer != nil {
                 room := rooms[UDP_endpoint_pointer^.room_id]
+
+                if room == nil {
+                    fmt.println("This was a bug.")
+                    return
+                }
 
                 for user, user_info in room {
                     if user != UDP_endpoint_pointer^.user_id {
@@ -359,24 +520,33 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 }
             }
         } else if n == 73 {
-            if UDP_endpoint_pointer == nil {
-                UDP_endpoint_pointer = new(UDP_endpoint_info)
-                UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
-            } else {
-                delete(UDP_endpoint_pointer^.room_id)
-                delete(UDP_endpoint_pointer^.user_id)
-            }
-            
-            user_id := strings.clone(string(buffer[1:37]))
-            room_id := strings.clone(string(buffer[37:73]))
+            fmt.println("Entered the one path.")
+            user_id := string(buffer[1:37])
+            room_id := string(buffer[37:73])
 
-            user_pointer := rooms[room_id][user_id]
+            fmt.println(room_id, user_id)
+            room := rooms[room_id]
+            user_pointer := room[user_id]
+            fmt.println("1")
             if user_pointer != nil {
-                UDP_endpoint_pointer^ = {
-                    user_id = user_id,
-                    room_id = room_id,
+                if UDP_endpoint_pointer == nil {
+                    fmt.println("failed in UDP_endpoint_pointer")
+                    UDP_endpoint_pointer = new(UDP_endpoint_info)
+                    UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
+                } else {
+                    if room_id == "" {
+                        fmt.println("room_id was the culprit")
+                    }
+                    if user_id == "" {
+                        fmt.println("user_id was the culprit")
+                    }
+                    delete(UDP_endpoint_pointer^.room_id)
+                    delete(UDP_endpoint_pointer^.user_id)
                 }
-
+                UDP_endpoint_pointer^ = {
+                    user_id = strings.clone(user_id),
+                    room_id = strings.clone(room_id),
+                }
                 // Add these debug prints:
                 fmt.println("Rooms:", rooms)
                 fmt.printfln("UDP user_id: '%s' (len=%d)", UDP_endpoint_pointer^.user_id, len(UDP_endpoint_pointer^.user_id))
@@ -407,12 +577,12 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 fmt.println(frame)
                 return
             } else {
-                delete(user_id)
-                delete(room_id)
                 fmt.println("Bad UDP connection request")
             }
         } else {
             fmt.println("Bad UDP connection request")
         }
+    } else {
+        fmt.println("I got to the end.")
     }
 }
