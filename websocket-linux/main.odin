@@ -1,5 +1,9 @@
 package main
 
+import "core:crypto/hash"
+import "core:encoding/hex"
+import "core:crypto/hmac"
+import "core:crypto"
 import "core:time"
 import "core:strings"
 import "core:encoding/json"
@@ -9,19 +13,31 @@ import "core:os"
 import "core:sys/linux"
 import "websocket"
 import "signaling"
+import "protocol"
 
 user_info :: struct {
     TCP_socket: net.TCP_Socket,
-    UDP_addr : net.Endpoint,
     sdps : [dynamic]string,
     ICE_candidates : [dynamic]string,
+    UDP_addr : net.Endpoint,
+    UDP_secret: [32]u8,
+    authenticated: bool,
+    udp_last_seen: time.Time,
+}
+
+SESSION_TIMEOUT :: 30 * time.Second
+ACCEPTABLE_UDP_GAP :: 100
+
+UDP_secret_msg :: struct {
+        type:   string,
+        secret: string,
 }
 
 room_users :: map[string] ^user_info
 
 rooms: map[string] room_users
 
-online_users: map[string]net.TCP_Socket
+// online_users: map[string]net.TCP_Socket
 
 TCP_socket_info :: struct {
     TCP_addr: net.Endpoint,
@@ -33,7 +49,8 @@ TCP_sockets : map[net.TCP_Socket] ^TCP_socket_info
 
 UDP_endpoint_info :: struct {
     user_id: string,
-    room_id: string
+    room_id: string,
+    last_seq_num: u32,
 }
 
 UDP_endpoints : map[net.Endpoint] ^UDP_endpoint_info
@@ -216,8 +233,6 @@ handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
 
 handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websocket.Frame) {
 
-    // No delete needed! payload points into buffer
-    
     #partial switch frame.opcode {
     case .Text:
         current_socket := TCP_sockets[socket]
@@ -244,6 +259,19 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                     user_pointer^.TCP_socket = socket
                     user_pointer^.sdps = make([dynamic]string)
                     user_pointer^.ICE_candidates = make([dynamic]string)
+                    user_pointer.udp_last_seen = time.now()
+                    crypto.rand_bytes(user_pointer.UDP_secret)
+
+                    udp_secret_msg := UDP_secret_msg {
+                        type = "udp_secret",
+                        secret = hex.encode(user_pointer.UDP_secret, context.temp_allocator),
+                    }
+
+                    json_payload, err := json.marshal(udp_secret_msg, {pretty = true}, context.temp_allocator)
+                    if err == nil {
+                        frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                        net.send_tcp(socket, frame)
+                    }
 
                     room := rooms[message.room_id]
                     previous_session := room[message.user_id]
@@ -485,10 +513,16 @@ connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
 
 handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
     buffer: [2048]byte
-    string_buffer := buffer[:]
 
-    n, UDP_endpoint, error := net.recv_udp(UDP_socket, string_buffer)
+    n, UDP_endpoint, error := net.recv_udp(UDP_socket, buffer[:])
     UDP_endpoint_pointer := UDP_endpoints[UDP_endpoint]
+
+    if error != .None || n == 0 {
+        fmt.println(error)
+        return
+    }
+
+    string_buffer := buffer[:n]
 
     UDP_rate_limit := UDP_rate_limits[UDP_endpoint]
     UDP_rate_limit += 1
@@ -502,87 +536,246 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
 
     fmt.printfln("Received UDP packet: %d bytes from %v", n, UDP_endpoint)
 
-    if error == net.UDP_Recv_Error.None && n > 0 {
-        if buffer[0] == 0 {
-            fmt.println("Entered the zero path.")
-            if UDP_endpoint_pointer != nil {
-                room := rooms[UDP_endpoint_pointer^.room_id]
+    msg_type, type_ok := protocol.parse_message_type(string_buffer)
+    if !type_ok {
+        fmt.printfln("Invalid message type from %v", UDP_endpoint)
+        return
+    }
 
-                if room == nil {
-                    fmt.println("This was a bug.")
-                    return
-                }
+    switch msg_type {
+        case .Register:
+            user_id, room_id, received_hmac, is_valid := protocol.parse_register(buffer[:n])
 
-                for user, user_info in room {
-                    if user != UDP_endpoint_pointer^.user_id {
-                        net.send_udp(UDP_socket, buffer[1:n], user_info.UDP_addr)
-                    }
-                }
+            if !is_valid {
+                fmt.println("✗ Failed to parse register packet")
+                return
             }
-        } else if n == 73 {
-            fmt.println("Entered the one path.")
-            user_id := string(buffer[1:37])
-            room_id := string(buffer[37:73])
 
-            fmt.println(room_id, user_id)
+            // fmt.println(room_id, user_id)
             room := rooms[room_id]
             user_pointer := room[user_id]
-            fmt.println("1")
-            if user_pointer != nil {
-                if UDP_endpoint_pointer == nil {
-                    fmt.println("failed in UDP_endpoint_pointer")
-                    UDP_endpoint_pointer = new(UDP_endpoint_info)
-                    UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
-                } else {
-                    if room_id == "" {
-                        fmt.println("room_id was the culprit")
-                    }
-                    if user_id == "" {
-                        fmt.println("user_id was the culprit")
-                    }
-                    delete(UDP_endpoint_pointer^.room_id)
-                    delete(UDP_endpoint_pointer^.user_id)
-                }
-                UDP_endpoint_pointer^ = {
-                    user_id = strings.clone(user_id),
-                    room_id = strings.clone(room_id),
-                }
-                // Add these debug prints:
-                fmt.println("Rooms:", rooms)
-                fmt.printfln("UDP user_id: '%s' (len=%d)", UDP_endpoint_pointer^.user_id, len(UDP_endpoint_pointer^.user_id))
-                fmt.printfln("UDP room_id: '%s' (len=%d)", UDP_endpoint_pointer^.room_id, len(UDP_endpoint_pointer^.room_id))
-                fmt.printfln("Looking in room: %v", rooms[UDP_endpoint_pointer^.room_id])
-                fmt.printfln("Looking for user: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id])
-                fmt.printfln("User info: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id]^)
-                                
-                user_pointer^.UDP_addr = UDP_endpoint
 
-                builder := strings.builder_from_slice(string_buffer)
-                reply : struct {type : string, UDP_endpoint : net.Endpoint} = {"udp_connected", UDP_endpoint}
-                json.marshal_to_builder(
-                    &builder,
-                    reply,
-                    &{
-                        // Adds indentation etc
-                        pretty = true,
-                        // Output enum member names instead of numeric value.
-                        use_enum_names = true,
-                    }
-                )
-                fmt.println(reply)
-                frame := websocket.encode_frame(builder.buf[:], .Text)
-                defer delete(frame)
-                fmt.println(user_pointer^.TCP_socket)
-                net.send_tcp(user_pointer^.TCP_socket, frame)
-                fmt.println(frame)
+            fmt.printfln("Register from %v: user=%s, room=%s", UDP_endpoint, user_id, room_id)
+
+            if user_pointer == nil || !user_pointer^.authenticated {
+                fmt.printfln("✗ User %s not authenticated", user_id)
+                delete(room_id)
+                delete(user_id)
                 return
-            } else {
-                fmt.println("Bad UDP connection request")
             }
-        } else {
-            fmt.println("Bad UDP connection request")
-        }
-    } else {
-        fmt.println("I got to the end.")
+
+            if time.diff(user_pointer^.udp_last_seen, time.now()) > SESSION_TIMEOUT {
+                fmt.println("Session timed out")
+                connection_cleanup(epoll_fd, user_pointer^.TCP_socket)
+                return
+            }
+
+            // Compute expected HMAC
+            expected_hmac: [32]u8
+            hmac.sum(hash.Algorithm.SHA256,
+                key = user_pointer^.UDP_secret[:],
+                msg = buffer[1:33],
+                dst = expected_hmac[:],
+            )
+
+            if !constant_time_compare(received_hmac, expected_hmac[:]) {
+                fmt.printfln("✗ Invalid HMAC from %v", UDP_endpoint)
+                return
+            }
+
+            fmt.println("✓ HMAC validated")
+            
+            if UDP_endpoint_pointer == nil {
+                // fmt.println("failed in UDP_endpoint_pointer")
+                UDP_endpoint_pointer = new(UDP_endpoint_info)
+                UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
+            } else {
+                if room_id == "" {
+                    fmt.println("room_id was the culprit")
+                }
+                if user_id == "" {
+                    fmt.println("user_id was the culprit")
+                }
+                delete(UDP_endpoint_pointer^.room_id)
+                delete(UDP_endpoint_pointer^.user_id)
+            }
+            UDP_endpoint_pointer^ = {
+                user_id = user_id,
+                room_id = room_id,
+            }
+
+            user_pointer^.UDP_addr = UDP_endpoint
+            user_pointer.udp_last_seen = time.now()
+
+            // IMPORTANT: Invalidate secret to prevent replay attacks
+            crypto.rand_bytes(user_pointer^.UDP_secret[:])
+            
+            // Send ACK (echo the register packet)
+            net.send_udp(UDP_socket, string_buffer, UDP_endpoint)
+            
+            fmt.printfln("✓ UDP registered for user %s from %v", user_id, UDP_endpoint)
+
+            // Add these debug prints:
+            // fmt.println("Rooms:", rooms)
+            // fmt.printfln("UDP user_id: '%s' (len=%d)", UDP_endpoint_pointer^.user_id, len(UDP_endpoint_pointer^.user_id))
+            // fmt.printfln("UDP room_id: '%s' (len=%d)", UDP_endpoint_pointer^.room_id, len(UDP_endpoint_pointer^.room_id))
+            // fmt.printfln("Looking in room: %v", rooms[UDP_endpoint_pointer^.room_id])
+            // fmt.printfln("Looking for user: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id])
+            // fmt.printfln("User info: %v", rooms[UDP_endpoint_pointer^.room_id][UDP_endpoint_pointer^.user_id]^)
+
+            // builder := strings.builder_from_slice(string_buffer)
+            // reply : struct {type : string, UDP_endpoint : net.Endpoint} = {"udp_connected", UDP_endpoint}
+            // json.marshal_to_builder(
+            //     &builder,
+            //     reply,
+            //     &{
+            //         // Adds indentation etc
+            //         pretty = true,
+            //         // Output enum member names instead of numeric value.
+            //         use_enum_names = true,
+            //     }
+            // )
+            // fmt.println(reply)
+            // frame := websocket.encode_frame(builder.buf[:], .Text)
+            // defer delete(frame)
+            // fmt.println(user_pointer^.TCP_socket)
+            // net.send_tcp(user_pointer^.TCP_socket, frame)
+            // fmt.println(frame)
+        
+
+        case .Media:
+            if UDP_endpoint_pointer == nil {
+                fmt.printfln("Media from unregistered endpoint: %v", UDP_endpoint)
+                return
+            }
+
+            room := rooms[UDP_endpoint_pointer^.room_id]
+            current_user_session := room[UDP_endpoint_pointer^.user_id]
+
+            if current_user_session == nil || !current_user_session^.authenticated {
+                fmt.printfln("Media from unauthenticated user")
+                return
+            }
+
+            if time.diff(current_user_session^.udp_last_seen, time.now()) > SESSION_TIMEOUT {
+                fmt.println("Session timed out")
+                connection_cleanup(epoll_fd, current_user_session^.TCP_socket)
+                return
+            }
+
+            seq_num, payload, ok := protocol.parse_media(string_buffer)
+            if !ok {
+                fmt.println("Failed to parse media packet")
+                return
+            }
+
+            if UDP_endpoint_pointer^.last_seq_num > 0 {  // Not first packet
+                gap := i64(seq_num) - i64(UDP_endpoint_pointer^.last_seq_num)
+                
+                if gap < 0 && -gap < ACCEPTABLE_UDP_GAP {
+                    // Way too old - likely replay attack
+                    fmt.printfln("Rejecting old packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
+                    return
+                }
+                
+                if gap > ACCEPTABLE_UDP_GAP || -gap > ACCEPTABLE_UDP_GAP {
+                    // Suspiciously far ahead or far back - possible attack
+                    fmt.printfln("Rejecting suspicious packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
+                    return
+                }
+                
+                // Within acceptable range - update last_seq to highest seen
+                if seq_num > UDP_endpoint_pointer^.last_seq_num {
+                   UDP_endpoint_pointer^.last_seq_num = seq_num
+                }
+            } else {
+                // First packet from this endpoint
+                UDP_endpoint_pointer^.last_seq_num = seq_num
+            }
+            
+            current_user_session^.udp_last_seen = time.now()
+
+            forwarded := 0
+            for user, user_info in room {
+                if user != UDP_endpoint_pointer^.user_id && user_info^.UDP_addr != {} {
+                    net.send_udp(UDP_socket, string_buffer, user_info.UDP_addr)
+                    forwarded += 1
+                }
+            }
+
+            if forwarded > 0 {
+                fmt.printfln("Forwarded media from %s to %d peers (%d bytes)", UDP_endpoint_pointer^.user_id, forwarded, len(payload))
+            }
+            
+
+        case .Keepalive:
+            if UDP_endpoint_pointer == nil {
+                fmt.printfln("Media from unregistered endpoint: %v", UDP_endpoint)
+                return
+            }
+
+            room := rooms[UDP_endpoint_pointer^.room_id]
+            current_user_session := room[UDP_endpoint_pointer^.user_id]
+
+            if current_user_session == nil || !current_user_session^.authenticated {
+                fmt.printfln("Media from unauthenticated user")
+                return
+            }
+
+            if time.diff(current_user_session^.udp_last_seen, time.now()) > SESSION_TIMEOUT {
+                fmt.println("Session timed out")
+                connection_cleanup(epoll_fd, current_user_session^.TCP_socket)
+                return
+            }
+
+            seq_num, payload, ok := protocol.parse_media(string_buffer)
+            if !ok {
+                fmt.println("Failed to parse keep alive packet")
+                return
+            }
+
+            if UDP_endpoint_pointer^.last_seq_num > 0 {  // Not first packet
+                gap := i64(seq_num) - i64(UDP_endpoint_pointer^.last_seq_num)
+                
+                if gap < 0 && -gap < ACCEPTABLE_UDP_GAP {
+                    // Way too old - likely replay attack
+                    fmt.printfln("Rejecting old packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
+                    return
+                }
+                
+                if gap > ACCEPTABLE_UDP_GAP || -gap > ACCEPTABLE_UDP_GAP {
+                    // Suspiciously far ahead or far back - possible attack
+                    fmt.printfln("Rejecting suspicious packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
+                    return
+                }
+                
+                // Within acceptable range - update last_seq to highest seen
+                if seq_num > UDP_endpoint_pointer^.last_seq_num {
+                   UDP_endpoint_pointer^.last_seq_num = seq_num
+                }
+            } else {
+                // First packet from this endpoint
+                UDP_endpoint_pointer^.last_seq_num = seq_num
+            }
+            
+            current_user_session^.udp_last_seen = time.now()
+
+            fmt.printfln("Keepalive from %s (seq=%d)", UDP_endpoint_pointer^.user_id, seq_num)
+            
+            net.send_udp(UDP_socket, string_buffer, UDP_endpoint)
     }
+}
+
+// Constant-time comparison (CRITICAL for security)
+constant_time_compare :: proc(a, b: []byte) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    
+    result : u8
+    for i in 0..<len(a) {
+        result |= a[i] ~ b[i]
+    }
+    
+    return result == 0
 }
