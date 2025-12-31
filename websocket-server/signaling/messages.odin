@@ -22,10 +22,15 @@ ICE_Candidate_Message :: struct {
     candidate: string,
 }
 
+Auth_Message :: struct {
+    token: string,
+}
+
 Message_Union :: union {
     Join_Message,
     Offer_Message,
     ICE_Candidate_Message,
+    Auth_Message,
 }
 
 Answer_Message :: struct {
@@ -55,6 +60,18 @@ parse_message :: proc(payload: []byte, message: ^Message_Union) -> (is_valid: bo
             type, is_type := object["type"].(json.String)
             if is_type {
               switch type {
+                case "Auth":
+                    token, token_success := object["token"].(json.String)
+                    
+                    if !token_success {
+                        fmt.println("token parsing failure")
+                        return false
+                    }
+                    
+                    message^ = Auth_Message {
+                        token = strings.clone(token),
+                    }
+                
                 case "Join":
                     room_id, room_id_success := object["room_id"].(json.String)
                     user_id, user_id_success := object["user_id"].(json.String)
@@ -73,7 +90,7 @@ parse_message :: proc(payload: []byte, message: ^Message_Union) -> (is_valid: bo
                     if room_id_success && user_id_success {
                         message^ = Join_Message {
                             room_id = strings.clone(room_id),
-                            user_id = strings.clone(user_id),
+                            user_id = user_id,
                         }
                     } else if !room_id_success {
                         fmt.println("Bad join room id")

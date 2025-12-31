@@ -14,19 +14,22 @@ import "core:sys/linux"
 import "websocket"
 import "signaling"
 import "protocol"
+import "openssl"
+import "jwt"
+import "database"
 
 user_info :: struct {
     TCP_socket: net.TCP_Socket,
+    ssl: ^openssl.SSL,
+    authenticated: bool,
     sdps : [dynamic]string,
     ICE_candidates : [dynamic]string,
     UDP_addr : net.Endpoint,
     UDP_secret: [32]u8,
-    authenticated: bool,
     udp_last_seen: time.Time,
 }
 
 SESSION_TIMEOUT :: 30 * time.Second
-ACCEPTABLE_UDP_GAP :: 100
 
 UDP_secret_msg :: struct {
         type:   string,
@@ -40,9 +43,11 @@ rooms: map[string] room_users
 // online_users: map[string]net.TCP_Socket
 
 TCP_socket_info :: struct {
+    socket: net.TCP_Socket,
     TCP_addr: net.Endpoint,
     user_id: string,
-    room_id: string
+    room_id: string,
+    ssl: ^openssl.SSL,
 }
 
 TCP_sockets : map[net.TCP_Socket] ^TCP_socket_info
@@ -50,8 +55,15 @@ TCP_sockets : map[net.TCP_Socket] ^TCP_socket_info
 UDP_endpoint_info :: struct {
     user_id: string,
     room_id: string,
-    last_seq_num: u32,
+    UDP_packet_seq: UDP_packet_seq,
 }
+
+UDP_packet_seq :: struct {
+       highest_seq: u32,
+       seen_bitmap: u64,
+}
+
+ACCEPTABLE_UDP_GAP :: 100
 
 UDP_endpoints : map[net.Endpoint] ^UDP_endpoint_info
 
@@ -60,6 +72,29 @@ UDP_rate_limits : map[net.Endpoint] int
 MAX_TCP_PAYLOAD_SIZE :: 2048
 
 main :: proc() {
+    ssl_ctx := create_ssl_context()
+    if ssl_ctx == nil {
+        fmt.eprintln("Failed to create SSL context")
+        os.exit(1)
+    }
+
+    // Connect to database
+    db, db_ok := database.connect(
+        host = "localhost",
+        port = 5432,
+        dbname = "testing_db",
+        user = "test_user",
+        password = "EarlyBuilder",
+    )
+    if !db_ok {
+        fmt.eprintln("Failed to connect to database")
+        os.exit(1)
+    }
+    defer database.disconnect(&db)
+    
+    fmt.println("✓ Database connected")
+
+
     TCP_endpoint := net.Endpoint{
         address = net.IP4_Loopback,
         port = 8000,
@@ -127,7 +162,7 @@ main :: proc() {
                 if cast(net.UDP_Socket)events[i].data.fd == UDP_socket {
                     handle_udp_packet(epoll_fd, UDP_socket)
                 } else if cast(net.TCP_Socket)events[i].data.fd == listener {
-                    accept_client(epoll_fd, listener)
+                    accept_client(epoll_fd, listener, ssl_ctx, &db)
                 } else {
                     // Existing client has data
                     // Read and process
@@ -143,7 +178,7 @@ main :: proc() {
     }
 }
 
-accept_client :: proc(epoll_fd: linux.Fd, listener: net.TCP_Socket) {
+accept_client :: proc(epoll_fd: linux.Fd, listener: net.TCP_Socket, ssl_ctx: ^openssl.SSL_CTX, db: ^database.DB_Connection) {
 
     // Accept new client
     client_socket, client_addr, accept_err := net.accept_tcp(listener)
@@ -153,50 +188,114 @@ accept_client :: proc(epoll_fd: linux.Fd, listener: net.TCP_Socket) {
     }
     
     fmt.println("New connection from:", client_addr)
+
+    // Create SSL object
+    ssl := openssl.SSL_new(ssl_ctx)
+    if ssl == nil {
+        fmt.eprintln("Failed to create SSL object")
+        net.close(client_socket)
+        return
+    }
+
+    // Attach socket
+    if openssl.SSL_set_fd(ssl, i32(client_socket)) == 0 {
+        fmt.eprintln("Failed to set SSL file descriptor")
+        openssl.SSL_free(ssl)
+        net.close(client_socket)
+        return
+    }
+
+    // TLS HANDSHAKE
+    result := openssl.SSL_accept(ssl)
+    if result <= 0 {
+        error := openssl.SSL_get_error(ssl, result)
+        fmt.eprintfln("TLS handshake failed: error=%d", error)
+        openssl.SSL_free(ssl)
+        net.close(client_socket)
+        return
+    }
+
+    fmt.println("✓ TLS handshake successful")
+
     // Read handshake
     buffer: [4096]byte
-    n, err := net.recv_tcp(client_socket, buffer[:])
-    if err != nil || n == 0 {
-        fmt.println("Failed to read:", err)
+    n := openssl.SSL_read(ssl, raw_data(buffer[:]), 4096)
+
+    if n <= 0 {
+        fmt.println("Failed to read WebSocket handshake")
+        openssl.SSL_free(ssl)
+        net.close(client_socket)
         return
     }
     
-    // Perform handshake
-    response, ok := websocket.perform_handshake(string(buffer[:n]))
-    if !ok {
-        fmt.println("✗ Handshake failed")
-        return
-    }
-    defer delete(response)
-    
-    // Send response
-    bytes_sent, send_err := net.send_tcp(client_socket, transmute([]byte)response)
-    if send_err != net.TCP_Send_Error.None {
-        fmt.println("Failed to send:", send_err)
-        return
-    }
+    request := string(buffer[:n])
 
-    if bytes_sent == 0 {
-        fmt.println("Nothing sent!")
+    // Parse request to determine type
+    req, req_ok := parse_http_request(request)
+
+    // Route based on request type
+    if req_ok && req.method == "POST" && req.path == "/login" {
+        // HTTP login endpoint
+        fmt.println("→ Routing to login endpoint")
+        handle_login_endpoint(client_socket, ssl, db, req.body)
         return
-    }
-
-    // Add new client to epoll
-    event : linux.EPoll_Event = {
-        events = {.IN},
-        data = linux.EPoll_Data{fd = cast(linux.Fd)client_socket}
-    }
-    error := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)client_socket, &event)
-    if error != linux.Errno.NONE {
-        fmt.eprintfln("Couldn't add %v to epoll list", client_addr)
+        
+    } else if req_ok && req.method == "POST" && req.path == "/register" {
+        // HTTP register endpoint (placeholder)
+        fmt.println("→ Routing to register endpoint")
+        handle_register_endpoint(client_socket, ssl, db, req.body)
         return
+        
+    } else if strings.contains(strings.to_lower(request, context.temp_allocator), "upgrade: websocket") {
+        // WebSocket upgrade request
+
+        response, ok := websocket.perform_handshake(request)
+        if !ok {
+            fmt.println("✗ WebSocket handshake failed")
+            openssl.SSL_free(ssl)
+            net.close(client_socket)
+            return
+        }
+        defer delete(response)
+        
+        // Send response
+        bytes_sent := openssl.SSL_write(ssl, raw_data(transmute([]byte)response), i32(len(response)))
+        if bytes_sent <= 0 {
+            fmt.println("Failed to send WebSocket response")
+            openssl.SSL_free(ssl)
+            net.close(client_socket)
+            return
+        }
+
+        // Add new client to epoll
+        event : linux.EPoll_Event = {
+            events = {.IN},
+            data = linux.EPoll_Data{fd = cast(linux.Fd)client_socket}
+        }
+        error := linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.ADD, cast(linux.Fd)client_socket, &event)
+        if error != linux.Errno.NONE {
+            fmt.eprintfln("Couldn't add %v to epoll list", client_addr)
+            openssl.SSL_free(ssl)
+            net.close(client_socket)
+            return
+        }
+
+        client_pointer := new(TCP_socket_info)
+        client_pointer^.socket = client_socket
+        client_pointer^.TCP_addr = client_addr
+        client_pointer^.ssl = ssl
+        TCP_sockets[client_socket] = client_pointer
+
+        fmt.println("✓ WebSocket connected!")
+    } else {
+        // Unknown request - 404
+        fmt.println("→ Unknown request, sending 404")
+        response := "HTTP/1.1 404 Not Found\r\n\r\n"
+        openssl.SSL_write(ssl, raw_data(response), i32(len(response)))
+        openssl.SSL_free(ssl)
+        openssl.SSL_shutdown(ssl)
+        net.close(client_socket)
     }
-
-    client_pointer := new(TCP_socket_info)
-    client_pointer^.TCP_addr = client_addr
-    TCP_sockets[client_socket] = client_pointer
-
-    fmt.println("✓ WebSocket connected!")
 }
 
 handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
@@ -205,13 +304,16 @@ handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
     buffer: [MAX_TCP_PAYLOAD_SIZE]byte
     slice := buffer[:]
 
-    n, err := net.recv_tcp(socket, buffer[:])
-    if err != nil || n == 0 {
-        fmt.println("Client disconnected")
+    client_info := TCP_sockets[socket]
+    if client_info == nil || client_info.ssl == nil {
+        fmt.println("Invalid client")
         connection_cleanup(epoll_fd, socket)
         return
-    } else if err == net.TCP_Recv_Error.Insufficient_Resources {
-        fmt.println("Bad request")
+    }
+
+    n := int(openssl.SSL_read(client_info.ssl, raw_data(buffer[:]), MAX_TCP_PAYLOAD_SIZE))
+    if n == 0 {
+        fmt.println("Client disconnected")
         connection_cleanup(epoll_fd, socket)
         return
     }
@@ -226,55 +328,110 @@ handle_client :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
         }
         tracker += consumed
 
-        handle_message(epoll_fd, socket, frame)
+        handle_message(epoll_fd, client_info, frame)
     }
 }
     
 
-handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websocket.Frame) {
+handle_message :: proc(epoll_fd: linux.Fd, client_info: ^TCP_socket_info, frame: websocket.Frame) {
+
+    socket := client_info^.socket
+    ssl := client_info^.ssl
 
     #partial switch frame.opcode {
     case .Text:
-        current_socket := TCP_sockets[socket]
-
-        if current_socket == nil {
-            return
-        }
-
         message_union : signaling.Message_Union
 
         is_valid := signaling.parse_message(frame.payload, &message_union)
         if is_valid {
             switch message in message_union {
+                case signaling.Auth_Message:
+                    // Validate JWT
+                    claims, valid := jwt.validate_jwt(message.token)
+                    if !valid {
+                        fmt.println("✗ Invalid JWT token")
+                        connection_cleanup(epoll_fd, socket)
+                        return
+                    }
+                    
+                    // Mark client as authenticated
+                    client_info^.user_id = claims.user_id
+                    
+                    fmt.printfln("✓ User %s authenticated via JWT", claims.user_id)
+                    
+                    // Send success response
+                    auth_response := struct {
+                        type: string,
+                        success: bool,
+                        user_id: string,
+                    }{
+                        type = "auth_success",
+                        success = true,
+                        user_id = claims.user_id,
+                    }
+                    
+                    json_payload, _ := json.marshal(auth_response, {pretty = true}, context.temp_allocator)
+                    frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
+                    openssl.SSL_write(ssl, raw_data(frame), i32(len(frame)))
+
                 case signaling.Join_Message:            
-                    if current_socket^.room_id != "" || current_socket^.user_id != "" {
+                    if message.room_id == "" {
+                        if message.user_id != "" {
+                            delete(message.user_id)
+                        }
+                        fmt.println("No rooms specified.")
                         connection_cleanup(epoll_fd, socket)
                         return
                     }
 
-                    current_socket^.room_id = message.room_id
-                    current_socket^.user_id = message.user_id
+                    if message.user_id == "" {
+                        delete(message.room_id)
+                        fmt.println("No users specified.")
+                        connection_cleanup(epoll_fd, socket)
+                        return
+                    }
+
+                    if client_info^.user_id != message.user_id {
+                        delete(message.room_id)
+                        fmt.println("✗ Illegal user")
+                        connection_cleanup(epoll_fd, socket)
+                        return
+                    }
+
+                    // Check if already in a room
+                    if client_info^.room_id != "" {
+                        delete(message.room_id)
+                        fmt.println("✗ User already in a room")
+                        connection_cleanup(epoll_fd, socket)
+                        return
+                    }
+
+                    client_info^.room_id = message.room_id
 
                     user_pointer := new(user_info)
                     user_pointer^.TCP_socket = socket
+                    user_pointer^.authenticated = true
+                    user_pointer^.ssl = ssl
                     user_pointer^.sdps = make([dynamic]string)
                     user_pointer^.ICE_candidates = make([dynamic]string)
                     user_pointer.udp_last_seen = time.now()
-                    crypto.rand_bytes(user_pointer.UDP_secret)
+
+                    UDP_secret := user_pointer^.UDP_secret[:]
+                    crypto.rand_bytes(UDP_secret)
 
                     udp_secret_msg := UDP_secret_msg {
                         type = "udp_secret",
-                        secret = hex.encode(user_pointer.UDP_secret, context.temp_allocator),
+                        secret = string(hex.encode(UDP_secret, context.temp_allocator)),
                     }
 
                     json_payload, err := json.marshal(udp_secret_msg, {pretty = true}, context.temp_allocator)
                     if err == nil {
                         frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
-                        net.send_tcp(socket, frame)
+                        bytes_sent := openssl.SSL_write(ssl, raw_data(frame), i32(len(frame)))
                     }
 
                     room := rooms[message.room_id]
-                    previous_session := room[message.user_id]
+                    previous_session := room[client_info^.user_id]
 
                     if previous_session != nil {
                         connection_cleanup(epoll_fd, previous_session^.TCP_socket)
@@ -308,7 +465,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                                 fmt.println("Cached sdp", error)
                             }
                             encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
-                            net.send_tcp(socket, encoded_frame)
+                            bytes_sent := openssl.SSL_write(ssl, raw_data(encoded_frame), i32(len(encoded_frame)))
                             fmt.printfln("Sent cached %v to %v", answer, message.user_id)
                             // time.sleep(10 * time.Second)
                         }
@@ -337,14 +494,14 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                                 fmt.println("Cached ICE_Candidate", error)
                             }
                             encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
-                            net.send_tcp(socket, encoded_frame)
+                            bytes_sent := openssl.SSL_write(ssl, raw_data(encoded_frame), i32(len(encoded_frame)))
                             fmt.printfln("Sent cached %v to %v", answer, message.user_id)
                             // time.sleep(10 * time.Second)
                         }
 
                     }
 
-                    room[message.user_id] = user_pointer
+                    room[client_info^.user_id] = user_pointer
                     rooms[message.room_id] = room
                     
                     // fmt.println("Message:", message)
@@ -357,7 +514,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                 case signaling.Offer_Message:
                     if message.is_room {
                         room := rooms[message.to]
-                        current_user := current_socket^.user_id
+                        current_user := client_info^.user_id
                         current_user_info := room[current_user]
 
                         answer : signaling.Answer_Message = {
@@ -384,7 +541,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                                     fmt.println("Answer:", error)
                                 }
                                 encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
-                                net.send_tcp(user_info^.TCP_socket, encoded_frame)
+                                bytes_sent := openssl.SSL_write(ssl, raw_data(encoded_frame), i32(len(encoded_frame)))
                                 fmt.printfln("Forwarded %v to %v", answer, user)
                                 // time.sleep(10 * time.Second)
                             }
@@ -396,7 +553,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                 case signaling.ICE_Candidate_Message:
                     if message.is_room {
                         room := rooms[message.to]
-                        current_user := current_socket^.user_id
+                        current_user := client_info^.user_id
                         current_user_info := room[current_user]
 
                         answer : signaling.Forwarded_ICE_Candidate = {
@@ -423,7 +580,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
                                     fmt.println("ICE_Candidate:", error)
                                 }
                                 encoded_frame := websocket.encode_frame(json_payload, websocket.Opcode.Text, context.temp_allocator)
-                                net.send_tcp(user_info^.TCP_socket, encoded_frame)
+                                bytes_sent := openssl.SSL_write(user_info^.ssl, raw_data(encoded_frame), i32(len(encoded_frame)))
                                 fmt.printfln("Forwarded %v to %v", answer, user)
                                 // time.sleep(10 * time.Second)
                             }
@@ -443,7 +600,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
         // Respond with pong (same payload)
         pong_frame := websocket.encode_frame(frame.payload, .Pong)
         defer delete(pong_frame)
-        net.send_tcp(socket, pong_frame)
+        bytes_sent := openssl.SSL_write(ssl, raw_data(pong_frame), i32(len(pong_frame)))
         
     case .Close:
         fmt.println("Client closing, acknowledging")
@@ -451,7 +608,7 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
         // Send close response
         close_frame := websocket.encode_frame([]byte{}, .Close)
         defer delete(close_frame)
-        net.send_tcp(socket, close_frame)
+        bytes_sent := openssl.SSL_write(ssl, raw_data(close_frame), i32(len(close_frame)))
         break
         
     case .Binary:
@@ -461,7 +618,11 @@ handle_message :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket, frame: websoc
 
 connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
     net.close(socket)
+
     TCP_pointer := TCP_sockets[socket]
+
+    openssl.SSL_shutdown(TCP_pointer.ssl)
+    openssl.SSL_free(TCP_pointer.ssl)
     room_id := TCP_pointer^.room_id
     user_id := TCP_pointer^.user_id
 
@@ -489,10 +650,12 @@ connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
 
             free(user_pointer)
             delete_key(&room_users_map, user_id)
+            delete(user_id)
 
             if len(room_users_map) == 0 {
                 delete(room_users_map)
                 delete_key(&rooms, room_id)
+                delete(room_id)
             }
             
 
@@ -505,6 +668,8 @@ connection_cleanup :: proc(epoll_fd: linux.Fd, socket: net.TCP_Socket) {
                 free(UDP_info)
             }
         }
+    } else {
+        delete(user_id)
     }
 
     linux.epoll_ctl(epoll_fd, linux.EPoll_Ctl_Opcode.DEL, cast(linux.Fd)(socket), nil)
@@ -639,7 +804,7 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
             // frame := websocket.encode_frame(builder.buf[:], .Text)
             // defer delete(frame)
             // fmt.println(user_pointer^.TCP_socket)
-            // net.send_tcp(user_pointer^.TCP_socket, frame)
+            // send_websocket_frame(user_pointer^.TCP_socket, frame)
             // fmt.println(frame)
         
 
@@ -669,28 +834,13 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 return
             }
 
-            if UDP_endpoint_pointer^.last_seq_num > 0 {  // Not first packet
-                gap := i64(seq_num) - i64(UDP_endpoint_pointer^.last_seq_num)
-                
-                if gap < 0 && -gap < ACCEPTABLE_UDP_GAP {
-                    // Way too old - likely replay attack
-                    fmt.printfln("Rejecting old packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
-                    return
-                }
-                
-                if gap > ACCEPTABLE_UDP_GAP || -gap > ACCEPTABLE_UDP_GAP {
-                    // Suspiciously far ahead or far back - possible attack
-                    fmt.printfln("Rejecting suspicious packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
-                    return
-                }
-                
-                // Within acceptable range - update last_seq to highest seen
-                if seq_num > UDP_endpoint_pointer^.last_seq_num {
-                   UDP_endpoint_pointer^.last_seq_num = seq_num
-                }
-            } else {
-                // First packet from this endpoint
-                UDP_endpoint_pointer^.last_seq_num = seq_num
+            if is_old_or_replayed(&(UDP_endpoint_pointer^.UDP_packet_seq), seq_num) {
+                return
+            }
+            
+            // Within acceptable range - update last_seq to highest seen
+            if seq_num > UDP_endpoint_pointer^.UDP_packet_seq.highest_seq {
+                UDP_endpoint_pointer^.UDP_packet_seq.highest_seq = seq_num
             }
             
             current_user_session^.udp_last_seen = time.now()
@@ -734,28 +884,8 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 return
             }
 
-            if UDP_endpoint_pointer^.last_seq_num > 0 {  // Not first packet
-                gap := i64(seq_num) - i64(UDP_endpoint_pointer^.last_seq_num)
-                
-                if gap < 0 && -gap < ACCEPTABLE_UDP_GAP {
-                    // Way too old - likely replay attack
-                    fmt.printfln("Rejecting old packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
-                    return
-                }
-                
-                if gap > ACCEPTABLE_UDP_GAP || -gap > ACCEPTABLE_UDP_GAP {
-                    // Suspiciously far ahead or far back - possible attack
-                    fmt.printfln("Rejecting suspicious packet: seq=%d (expected around %d)", seq_num, UDP_endpoint_pointer^.last_seq_num)
-                    return
-                }
-                
-                // Within acceptable range - update last_seq to highest seen
-                if seq_num > UDP_endpoint_pointer^.last_seq_num {
-                   UDP_endpoint_pointer^.last_seq_num = seq_num
-                }
-            } else {
-                // First packet from this endpoint
-                UDP_endpoint_pointer^.last_seq_num = seq_num
+            if is_old_or_replayed(&(UDP_endpoint_pointer^.UDP_packet_seq), seq_num) {
+                return
             }
             
             current_user_session^.udp_last_seen = time.now()
@@ -763,6 +893,7 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
             fmt.printfln("Keepalive from %s (seq=%d)", UDP_endpoint_pointer^.user_id, seq_num)
             
             net.send_udp(UDP_socket, string_buffer, UDP_endpoint)
+
     }
 }
 
@@ -778,4 +909,79 @@ constant_time_compare :: proc(a, b: []byte) -> bool {
     }
     
     return result == 0
+}
+
+is_old_or_replayed :: proc(window: ^UDP_packet_seq, seq: u32) -> bool {
+    
+    // Calculate gap as signed integer
+    gap := i64(seq) - i64(window.highest_seq)
+    
+    // Check if suspiciously far
+    if gap > ACCEPTABLE_UDP_GAP || gap < -ACCEPTABLE_UDP_GAP {
+        fmt.printfln("Rejecting suspicious packet: seq=%d (expected around %d)", seq, window.highest_seq)
+        return true
+    }
+    
+    // New packet (ahead of highest)
+    if seq > window.highest_seq {
+        shift := seq - window.highest_seq
+        window.seen_bitmap <<= shift
+        window.highest_seq = seq
+        window.seen_bitmap |= 1
+        return false
+    }
+    
+    // Old packet - check how old
+    age := window.highest_seq - seq
+    
+    if age > 10 {
+        // Too old to be useful (>10 packets = ~200ms)
+        fmt.printfln("Rejecting old packet: seq=%d (expected around %d)", seq, window.highest_seq)
+        return true
+    }
+    
+    // Recent enough - check if it's a replay
+    bit := u64(1) << age
+    if window.seen_bitmap & bit != 0 {
+        // Already received - this is a replay attack!
+        fmt.printfln("Replay detected: seq=%d", seq)
+        return true
+    }
+    
+    // First time seeing this recent packet - accept it
+    window.seen_bitmap |= bit
+    return false
+}
+
+
+create_ssl_context :: proc() -> ^openssl.SSL_CTX {
+    method := openssl.TLS_server_method()
+    ctx := openssl.SSL_CTX_new(method)
+    
+    if ctx == nil {
+        fmt.eprintln("Unable to create SSL context")
+        return nil
+    }
+    
+    // Load certificate
+    if openssl.SSL_CTX_use_certificate_file(ctx, "server.crt", openssl.SSL_FILETYPE_PEM) <= 0 {
+        fmt.eprintln("Failed to load certificate file: server.crt")
+        return nil
+    }
+    
+    // Load private key
+    if openssl.SSL_CTX_use_PrivateKey_file(ctx, "server.key", openssl.SSL_FILETYPE_PEM) <= 0 {
+        fmt.eprintln("Failed to load private key file: server.key")
+        return nil
+    }
+    
+    // Verify private key matches certificate
+    if openssl.SSL_CTX_check_private_key(ctx) == 0 {
+        fmt.eprintln("Private key does not match certificate")
+        return nil
+    }
+    
+    fmt.println("✓ TLS context initialized (certificate and key loaded)")
+    
+    return ctx
 }

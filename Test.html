@@ -5,30 +5,43 @@
 <div id="log"></div>
 <script>
 const log = document.getElementById('log');
-const ws = new WebSocket('ws://localhost:8000');
+const ws = new WebSocket('wss://localhost:8000');
+
+// Use the token you copied
+const token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidXNlci1hbGljZS0xMjM0NSIsImV4cCI6MTc2Njg3ODQ5OX0.7BZ7hAOCKRtPdAF-PFQwjSkxeg7clowgp9dyE0MZcMY';
 
 ws.onopen = () => {
-    log.innerHTML += '<p style="color:green">✓ Connected!</p>';
+    console.log('✓ Connected, authenticating...');
+    ws.send(JSON.stringify({
+        type: 'Auth',
+        token: token
+    }));
+};
+
+ws.onmessage = (event) => {
+    console.log('📨 Received:', event.data);
+    const data = JSON.parse(event.data);
     
-    // Send join message
-    const joinMsg = {
-        type: "Join",
-        room_id: "test-room",
-        user_id: "alice"
-    };
-    ws.send(JSON.stringify(joinMsg));
+    if (data.type === 'auth_success') {
+        console.log('✓ Authenticated as:', data.user_id);
+        
+        // Now join room
+        ws.send(JSON.stringify({
+            type: 'Join',
+            room_id: '12345678-1234-1234-1234-123456789012',
+            user_id: data.user_id
+        }));
+    } else if (data.type === 'udp_secret') {
+        console.log('✓ Joined room! UDP secret:', data.secret);
+    }
 };
 
-ws.onmessage = (e) => {
-    console.log('Echo:', e.data);  // Should see "Echo: Hello!"
-};
-
-ws.onerror = (e) => {
-    log.innerHTML += '<p style="color:red">✗ Error</p>';
+ws.onerror = (error) => {
+    console.error('✗ Error:', error);
 };
 
 ws.onclose = () => {
-    log.innerHTML += '<p>Disconnected</p>';
+    console.log('Connection closed');
 };
 
 </script>

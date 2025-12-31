@@ -4,7 +4,7 @@ import "core:strings"
 
 UDP_Message_Type :: enum u8 {
     Register  = 1,
-    Media     = 2,
+    Media = 2,
     Keepalive = 3,
 }
 
@@ -19,7 +19,7 @@ UDP_Register_Packet :: struct {
 UUID_SIZE :: 16
 HMAC_SIZE :: 32
 HEADER_SIZE_REGISTER :: 65
-HEADER_SIZE_MEDIA :: 5
+HEADER_SIZE_MEDIA :: 17
 HEADER_SIZE_KEEPALIVE :: 5
 
 parse_message_type :: proc(packet: []byte) -> (type: UDP_Message_Type, ok: bool) {
@@ -32,7 +32,7 @@ parse_message_type :: proc(packet: []byte) -> (type: UDP_Message_Type, ok: bool)
     case .Register, .Media, .Keepalive:
         return type, true
     case:
-        return .Register, false
+        return nil, false
     }
 }
 
