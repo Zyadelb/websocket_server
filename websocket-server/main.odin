@@ -755,12 +755,12 @@ handle_udp_packet :: proc(epoll_fd: linux.Fd, UDP_socket: net.UDP_Socket) {
                 UDP_endpoint_pointer = new(UDP_endpoint_info)
                 UDP_endpoints[UDP_endpoint] = UDP_endpoint_pointer
             } else {
-                if room_id == "" {
-                    fmt.println("room_id was the culprit")
-                }
-                if user_id == "" {
-                    fmt.println("user_id was the culprit")
-                }
+                // if room_id == "" {
+                //     fmt.println("room_id was the culprit")
+                // }
+                // if user_id == "" {
+                //     fmt.println("user_id was the culprit")
+                // }
                 delete(UDP_endpoint_pointer^.room_id)
                 delete(UDP_endpoint_pointer^.user_id)
             }
