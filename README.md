@@ -1,4 +1,3 @@
-```
 # websocket_server
 
 A chat and calling server written in Odin. Beta: built to prove the design and
@@ -11,4 +10,3 @@ learn the concurrency, not to run in production.
   to compare the two concurrency models.
 - websocket-test1/, websocket-test2/ - earlier experiments.
 - Test.html - a small browser client for manual testing.
-```
